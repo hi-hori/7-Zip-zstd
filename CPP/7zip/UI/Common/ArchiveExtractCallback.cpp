@@ -20,6 +20,7 @@
 #include "../../../Windows/FileDir.h"
 #include "../../../Windows/FileFind.h"
 #include "../../../Windows/FileName.h"
+#include "../../../Windows/FileSystem.h"
 #include "../../../Windows/PropVariant.h"
 #include "../../../Windows/PropVariantConv.h"
 
@@ -306,6 +307,12 @@ CArchiveExtractCallback::CArchiveExtractCallback():
   #ifdef Z7_USE_SECURITY_CODE
   _saclEnabled = InitLocalPrivileges();
   #endif
+  #ifdef Z7_EXTRACT_COW_CLONE
+  _cow_Enabled = false;
+  _cow_CanBeSource = false;
+  _curCrc_Defined = false;
+  _curCrc = 0;
+  #endif
 }
 
 
@@ -395,6 +402,10 @@ void CArchiveExtractCallback::Init(
     NDir::MyGetFullPathName(directoryPath, _dirPathPrefix_Full);
     NName::NormalizeDirPathPrefix(_dirPathPrefix_Full);
   }
+
+  #ifdef Z7_EXTRACT_COW_CLONE
+  Cow_SetupVolume();
+  #endif
 }
 
 
@@ -1310,6 +1321,223 @@ HRESULT CArchiveExtractCallback::CheckExistFile(FString &fullProcessedPath, bool
 
 
 
+#ifdef Z7_EXTRACT_COW_CLONE
+
+/* ---------- CoW clone restoring (-sncow) ----------
+   If (size, CRC32) of current item matches some already extracted file,
+   we restore it as ReFS block clone. Correctness doesn't depend on CRC:
+   we clone first, then compare decoded data with cloned content.
+   If all bytes match, the file stays as clone with zero writing.
+   On first mismatch we switch to normal writing from that position
+   (CoW unshares written clusters automatically). */
+
+
+Z7_CLASS_IMP_COM_1(
+  CCowVerifyOutStream
+  , ISequentialOutStream
+)
+public:
+  CMyComPtr<IOutStream> Base;   // writing stream of (already cloned) output file
+  COutFileStream *BaseSpec;
+  NIO::CInFile ReadFile;        // read handle of clone source file (cache-hot)
+  UInt64 Pos;
+  bool Diverged;
+private:
+  CByteBuffer _buf;
+};
+
+Z7_COM7F_IMF(CCowVerifyOutStream::Write(const void *data, UInt32 size, UInt32 *processedSize))
+{
+  if (processedSize)
+    *processedSize = 0;
+  if (size == 0)
+    return S_OK;
+
+
+  if (!Diverged)
+  {
+    if (_buf.Size() < size)
+      _buf.Alloc(size);
+    UInt32 readTotal = 0;
+    while (readTotal < size)
+    {
+      UInt32 cur = 0;
+      if (!ReadFile.ReadPart((Byte *)_buf + readTotal, size - readTotal, cur) || cur == 0)
+        break;
+      readTotal += cur;
+    }
+    UInt32 same = readTotal;
+    if (readTotal != size || memcmp(data, _buf, size) != 0)
+    {
+      same = 0;
+      const Byte *a = (const Byte *)data;
+      const Byte *b = (const Byte *)_buf;
+      while (same < readTotal && a[same] == b[same])
+        same++;
+    }
+    if (same == size)
+    {
+      Pos += size;
+      BaseSpec->ProcessedSize += size; // to keep size consistency in CloseFile()
+      if (processedSize)
+        *processedSize = size;
+      return S_OK;
+    }
+    // mismatch (or short read-back): switch to normal writing
+    Diverged = true;
+    RINOK(Base->Seek((Int64)(Pos + same), STREAM_SEEK_SET, NULL))
+    Pos += same;
+    BaseSpec->ProcessedSize += same;
+    data = (const Byte *)data + same;
+    size -= same;
+    if (processedSize)
+      *processedSize = same;
+    if (size == 0)
+      return S_OK;
+  }
+
+  UInt32 written = 0;
+  while (written < size)
+  {
+    UInt32 cur = 0;
+    RINOK(Base->Write((const Byte *)data + written, size - written, &cur))
+    if (cur == 0)
+      return E_FAIL;
+    written += cur;
+  }
+  Pos += size;
+  if (processedSize)
+    *processedSize += size;
+  return S_OK;
+}
+
+
+void CArchiveExtractCallback::Cow_SetupVolume()
+{
+  _cow_Enabled = false;
+  _cow_Candidates.Clear();
+  _cow_Paths.Clear();
+  if (!_ntOptions.RestoreCowClones || _stdOutMode || _testMode)
+    return;
+  // get root from "X:\..." or "\\?\X:\...". UNC paths are not supported
+  const FString &p = _dirPathPrefix_Full;
+  unsigned o = 0;
+  if (p.Len() >= 4 && p[0] == '\\' && p[1] == '\\' && p[2] == '?' && p[3] == '\\')
+    o = 4;
+  if (p.Len() < o + 3 || p[o + 1] != ':' || !IS_PATH_SEPAR(p[o + 2]))
+    return;
+  const FString root = p.Left(o + 3);
+  UString volName, fsName;
+  DWORD serial, maxLen, flags;
+  if (!NSystem::MyGetVolumeInformation(root, volName, &serial, &maxLen, &flags, fsName))
+    return;
+  if (!fsName.IsEqualTo_Ascii_NoCase("ReFS"))
+    return;
+  _cow_Enabled = true;
+}
+
+
+
+// returns index in _cow_Paths, or -1. (insertPos) receives the insertion position
+int CArchiveExtractCallback::Cow_FindCandidate(UInt64 size, UInt32 crc, unsigned &insertPos) const
+{
+  unsigned left = 0, right = _cow_Candidates.Size();
+  while (left != right)
+  {
+    const unsigned mid = (left + right) / 2;
+    const CCowCandidate &c = _cow_Candidates[mid];
+    if (size < c.Size || (size == c.Size && crc < c.Crc))
+      right = mid;
+    else if (size > c.Size || (size == c.Size && crc > c.Crc))
+      left = mid + 1;
+    else
+    {
+      insertPos = mid;
+      return (int)c.PathIndex;
+    }
+  }
+  insertPos = left;
+  return -1;
+}
+
+
+void CArchiveExtractCallback::Cow_AddCandidate(UInt64 size, UInt32 crc, const FString &path)
+{
+  unsigned pos;
+  if (path.IsEmpty() || Cow_FindCandidate(size, crc, pos) >= 0)
+    return; // keep existing candidate (first extracted file)
+  CCowCandidate c;
+  c.Size = size;
+  c.Crc = crc;
+  c.PathIndex = _cow_Paths.Size();
+  _cow_Paths.Add(path);
+  _cow_Candidates.Insert(pos, c);
+}
+
+
+HRESULT CArchiveExtractCallback::Cow_TryCloneCurrent(
+    const FString &srcPath, const FString &dstPath,
+    IOutStream *baseStream,
+    CMyComPtr<ISequentialOutStream> &outStreamLoc, bool &cowActive)
+{
+  cowActive = false;
+
+  {
+    NIO::CInFile srcFile;
+    if (!srcFile.OpenShared(srcPath, true))
+      return S_OK; // fallback to normal extracting
+    UInt64 srcLen = 0;
+    if (!srcFile.GetLength(srcLen) || srcLen != _curSize)
+      return S_OK;
+  }
+
+  /* we let CopyFile() clone the source: on ReFS (Windows 11 24H2+) it performs
+     block cloning internally (alignment and chunking included). on older
+     systems it degrades to a physical copy: the result is still verified
+     and correct, just without sharing.
+     note: CopyFile() also copies attributes and alternate streams of the
+     source; attributes are overwritten later from archive properties */
+  _outFileStreamSpec->Close();
+  bool ok = (::CopyFileW(srcPath, dstPath, FALSE) != FALSE);
+  if (ok)
+    ok = _outFileStreamSpec->Open_EXISTING(dstPath);
+
+  CCowVerifyOutStream *spec = NULL;
+  CMyComPtr<ISequentialOutStream> stream;
+  if (ok)
+  {
+    spec = new CCowVerifyOutStream;
+    stream = spec;
+    /* we compare decoded data with clone SOURCE file (just extracted, cache-hot)
+       instead of cloned target (cold read from disk). if source is modified
+       between cloning and comparing, mismatch switches to normal writing. */
+    if (!spec->ReadFile.OpenShared(srcPath, true))
+      ok = false;
+  }
+
+  if (!ok)
+  {
+    // recreate empty target and fallback to normal extracting
+    if (!_outFileStreamSpec->Create_ALWAYS_or_Open_ALWAYS(dstPath, true))
+    {
+      RINOK(SendMessageError_with_LastError(kCantOpenOutFile, dstPath))
+      return E_FAIL;
+    }
+    return S_OK;
+  }
+
+  spec->Base = baseStream;
+  spec->BaseSpec = _outFileStreamSpec;
+  spec->Pos = 0;
+  spec->Diverged = false;
+  outStreamLoc = stream;
+  cowActive = true;
+  return S_OK;
+}
+
+#endif // Z7_EXTRACT_COW_CLONE
+
+
 /*
 return:
   needExit = false: caller will     use (outStreamLoc) and _hashStreamSpec
@@ -1502,6 +1730,27 @@ HRESULT CArchiveExtractCallback::GetExtractStream(CMyComPtr<ISequentialOutStream
   }
   else // not reparse
   {
+    #ifdef Z7_EXTRACT_COW_CLONE
+    bool cowActive = false;
+    _cow_CanBeSource = true;
+    if (_cow_Enabled
+        && !_isSplit
+        && _curSize_Defined
+        && _curSize >= kCow_MinSize)
+    {
+      if (_curCrc_Defined)
+      {
+        unsigned insPos;
+        const int fi = Cow_FindCandidate(_curSize, _curCrc, insPos);
+        if (fi >= 0)
+        {
+          RINOK(Cow_TryCloneCurrent(_cow_Paths[(unsigned)fi], fullProcessedPath,
+              outFileStream_Loc, outStreamLoc, cowActive))
+        }
+      }
+    }
+    if (!cowActive)
+    #endif
     if (_ntOptions.PreAllocateOutFile && !_isSplit && _curSize_Defined && _curSize > (1 << 12))
     {
       // UInt64 ticks = GetCpuTicks();
@@ -1554,6 +1803,9 @@ HRESULT CArchiveExtractCallback::GetExtractStream(CMyComPtr<ISequentialOutStream
     {
       RINOK(outFileStream_Loc->Seek((Int64)_position, STREAM_SEEK_SET, NULL))
     }
+    #ifdef Z7_EXTRACT_COW_CLONE
+    if (!cowActive)
+    #endif
     outStreamLoc = outFileStream_Loc;
   } // if not reparse
 
@@ -1604,6 +1856,10 @@ Z7_COM7F_IMF(CArchiveExtractCallback::GetStream(UInt32 index, ISequentialOutStre
   _encrypted = false;
   _isSplit = false;
   _curSize_Defined = false;
+  #ifdef Z7_EXTRACT_COW_CLONE
+  _curCrc_Defined = false;
+  _cow_CanBeSource = false;
+  #endif
   _fileLength_WasSet = false;
   _isRenamed = false;
   // _fi.Clear();
@@ -1670,6 +1926,19 @@ Z7_COM7F_IMF(CArchiveExtractCallback::GetStream(UInt32 index, ISequentialOutStre
   RINOK(Archive_GetItemBoolProp(archive, index, kpidEncrypted, _encrypted))
 
   RINOK(GetUnpackSize())
+
+  #ifdef Z7_EXTRACT_COW_CLONE
+  if (_cow_Enabled)
+  {
+    NCOM::CPropVariant prop;
+    RINOK(archive->GetProperty(index, kpidCRC, &prop))
+    if (prop.vt == VT_UI4)
+    {
+      _curCrc = prop.ulVal;
+      _curCrc_Defined = true;
+    }
+  }
+  #endif
 
   #ifdef SUPPORT_ALT_STREAMS
   if (!_ntOptions.AltStreams.Val && _item.IsAltStream)
@@ -2712,7 +2981,21 @@ Z7_COM7F_IMF(CArchiveExtractCallback::SetOperationResult(Int32 opRes))
   #endif // Z7_SFX
 
   RINOK(CloseReparseAndFile())
-  
+
+#ifdef Z7_EXTRACT_COW_CLONE
+  if (_cow_Enabled
+      && _cow_CanBeSource
+      && opRes == NArchive::NExtract::NOperationResult::kOK
+      && _curSize_Defined
+      && _curSize >= kCow_MinSize
+      && !_item.IsDir
+      && !_diskFilePath.IsEmpty())
+  {
+    if (_curCrc_Defined)
+      Cow_AddCandidate(_curSize, _curCrc, _diskFilePath);
+  }
+#endif
+
 #ifdef Z7_USE_SECURITY_CODE
   RINOK(SetSecurityInfo(_index, _diskFilePath))
 #endif

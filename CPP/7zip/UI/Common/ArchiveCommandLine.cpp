@@ -207,7 +207,8 @@ enum Enum
   kNameTrailReplace,
 
   kDeleteAfterCompressing,
-  kSetArcMTime
+  kSetArcMTime,
+  kCowClones
 
   #ifndef Z7_NO_CRYPTO
   , kPassword
@@ -359,7 +360,8 @@ static const CSwitchForm kSwitchForms[] =
   { "snt", SWFRM_MINUS },
   
   { "sdel", SWFRM_SIMPLE },
-  { "stl", SWFRM_SIMPLE }
+  { "stl", SWFRM_SIMPLE },
+  { "sncow", SWFRM_MINUS }
 
   #ifndef Z7_NO_CRYPTO
   , { "p", SWFRM_STRING }
@@ -1644,6 +1646,8 @@ void CArcCmdLineParser::Parse2(CArcCmdLineOptions &options)
         nt.PreserveATime = true;
       if (parser[NKey::kShareForWrite].ThereIs)
         nt.OpenShareForWrite = true;
+      if (parser[NKey::kCowClones].ThereIs)
+        nt.RestoreCowClones = !parser[NKey::kCowClones].WithMinus;
     }
 
     if (parser[NKey::kZoneFile].ThereIs)

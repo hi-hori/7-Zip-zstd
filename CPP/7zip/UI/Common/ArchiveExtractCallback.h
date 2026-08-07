@@ -65,6 +65,10 @@ struct CExtractNtOptions
   bool PreserveATime;
   bool OpenShareForWrite;
 
+  // restore identical files as CoW clones (block clones) on ReFS.
+  // disabled by default. "-sncow" enables it.
+  bool RestoreCowClones;
+
   unsigned SymLinks_DangerousLevel;
 
   UInt64 MemLimit;
@@ -75,6 +79,7 @@ struct CExtractNtOptions
       ExtractOwner(false),
       PreserveATime(false),
       OpenShareForWrite(false),
+      RestoreCowClones(false),
       SymLinks_DangerousLevel(5),
       MemLimit((UInt64)(Int64)-1)
   {
@@ -96,6 +101,20 @@ struct CExtractNtOptions
 #ifndef UNDER_CE
 #define SUPPORT_LINKS
 #endif
+#endif
+
+#if defined(_WIN32) && !defined(UNDER_CE) && !defined(Z7_SFX)
+#define Z7_EXTRACT_COW_CLONE
+#endif
+
+#ifdef Z7_EXTRACT_COW_CLONE
+// candidate for CoW clone restoring: (size, CRC32) of extracted file -> path
+struct CCowCandidate
+{
+  UInt64 Size;
+  UInt32 Crc;
+  unsigned PathIndex;
+};
 #endif
 
 
@@ -449,6 +468,25 @@ private:
   
   bool _use_baseParentFolder_mode;
   UInt32 _baseParentFolder;
+ #endif
+
+ #ifdef Z7_EXTRACT_COW_CLONE
+  // CoW clone restoring (-sncow)
+  bool _cow_Enabled;        // option is set and destination volume is ReFS
+  bool _cow_CanBeSource;    // current item was written as normal file
+  bool _curCrc_Defined;
+  UInt32 _curCrc;
+  CRecordVector<CCowCandidate> _cow_Candidates; // sorted by (Size, Crc)
+  FStringVector _cow_Paths;
+
+  static const UInt32 kCow_MinSize = 1 << 16; // don't bother cloning tiny files
+
+  void Cow_SetupVolume();
+  int Cow_FindCandidate(UInt64 size, UInt32 crc, unsigned &insertPos) const;
+  void Cow_AddCandidate(UInt64 size, UInt32 crc, const FString &path);
+  HRESULT Cow_TryCloneCurrent(const FString &srcPath, const FString &dstPath,
+      IOutStream *baseStream,
+      CMyComPtr<ISequentialOutStream> &outStreamLoc, bool &cowActive);
  #endif
 
   UStringVector _removePathParts;
